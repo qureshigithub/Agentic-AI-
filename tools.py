@@ -56,84 +56,71 @@ def web_search(query: str) -> str:
 # ============================================
 # Tool 2 — URL Scraper
 # ============================================
+
 @tool
 def scrape_url(url: str) -> str:
-    """Scrape and return clean text content from a given URL for deeper reading."""
+    """Scrape and return clean text content from a given URL for deeper reading.
+    Rejects YouTube URLs automatically and uses realistic browser headers."""
+    
+    # 1️⃣ YouTube URLs  reject 
+    if "youtube.com" in url or "youtu.be" in url:
+        return "[ERROR] YouTube URLs cannot be scraped (blocked by platform). Please use a news or article URL instead."
+
+    # 2️⃣ Real Chrome browser headers 
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Cache-Control": "max-age=0",
+    }
+
     try:
-        # URL validate karo
-        if not url.startswith("http"):
-            return "Invalid URL — must start with http or https"
+        # URL validation
+        if not url.startswith(("http://", "https://")):
+            return "[ERROR] Invalid URL — must start with http or https"
 
-        resp = requests.get(
-            url,
-            timeout=8,
-            headers={"User-Agent": "Mozilla/5.0"}
-        )
+        # Session used (headers persistent rahenge)
+        session = requests.Session()
+        session.headers.update(headers)
+        
+        # Timeout 10 seconds
+        resp = session.get(url, timeout=10)
+        
+        # HTTP error codes handle
+        if resp.status_code == 403:
+            return "[ERROR] Access forbidden (403). This website blocks automated scraping. Try a different source (e.g., news site)."
+        elif resp.status_code == 404:
+            return "[ERROR] Page not found (404). URL may be broken."
+        elif resp.status_code != 200:
+            return f"[ERROR] URL returned status code: {resp.status_code}"
 
-        # Status check karo
-        if resp.status_code != 200:
-            return f"URL returned status code: {resp.status_code}"
-
+        # Parse HTML
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        # Noise remove karo
-        for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+        # Noise remove 
+        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
             tag.decompose()
 
+        # Text extract 
         text = soup.get_text(separator=" ", strip=True)
 
-        if not text:
-            return "No readable content found on this page."
+        if not text or len(text) < 50:
+            return "[WARNING] No meaningful text content found on this page."
 
-        logger.info(f"Scraping complete: {url}")
-        return text[:1500]  # 3000 → 1500 rate limit ke liye
+        logger.info(f"Scraping success: {url} → {len(text)} chars")
+        return text[:2000]
 
     except requests.exceptions.Timeout:
-        return "URL scraping timed out after 8 seconds."
-
+        return "[ERROR] Request timed out after 10 seconds."
     except requests.exceptions.ConnectionError:
-        return "Could not connect to URL — check internet connection."
-
+        return "[ERROR] Could not connect to URL — check internet or domain."
     except Exception as e:
-        logger.error(f"Scrape failed: {e}")
-        return f"Could not scrape URL: {str(e)}"
-
-# from langchain.tools import tool 
-# import requests
-# from bs4 import BeautifulSoup
-# from tavily import TavilyClient
-# import os 
-# from dotenv import load_dotenv
-# from rich import print
-# load_dotenv()
-
-# load_dotenv()
-
-# tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
-# @tool
-# def web_search(query : str) -> str:
-#     """Search the web for recent and reliable information on a topic . Returns Titles , URLs and snippets."""
-#     results = tavily.search(query=query,max_results=5)
-
-#     out = []
-
-#     for r in results['results']:
-#         out.append(
-#             f"Title: {r['title']}\nURL: {r['url']}\nSnippet: {r['content'][:300]}\n"
-#         )
-    
-#     return "\n----\n".join(out)
-
-# # print(web_search("what are the recent news of war?"))
-
-# @tool
-# def scrape_url(url: str) -> str:
-#     """Scrape and return clean text content from a given URL for deeper reading."""
-#     try:
-#         resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
-#         soup = BeautifulSoup(resp.text, "html.parser")
-#         for tag in soup(["script", "style", "nav", "footer"]):
-#             tag.decompose()
-#         return soup.get_text(separator=" ", strip=True)[:3000]
-#     except Exception as e:
-#         return f"Could not scrape URL: {str(e)}"
+        logger.error(f"Scrape failed for {url}: {e}")
+        return f"[ERROR] Unexpected error: {str(e)}"

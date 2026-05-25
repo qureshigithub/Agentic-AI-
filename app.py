@@ -1,6 +1,27 @@
-import streamlit as st
+import re
 import time
+import logging
+from tenacity import retry, wait_fixed, stop_after_attempt, retry_if_exception_type
+from groq import RateLimitError
+import streamlit as st
+
 from agents import build_reader_agent, build_search_agent, writer_chain, critic_chain
+from tools import web_search
+
+# ── Logging setup ──────────────────────────────────────────────────────────────
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ── Retry decorator (exactly as in pipeline.py) ──────────────────────────────
+@retry(
+    retry=retry_if_exception_type(RateLimitError),
+    wait=wait_fixed(15),
+    stop=stop_after_attempt(3),
+    reraise=True
+)
+def safe_invoke(chain, inputs: dict):
+    return chain.invoke(inputs)
+
 
 # ── Page config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -10,7 +31,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# ── Custom CSS ────────────────────────────────────────────────────────────────
+# ── Custom CSS (poora original CSS) ────────────────────────────────────────────
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Mono:wght@300;400;500&family=DM+Sans:ital,wght@0,300;0,400;0,500;1,300&display=swap');
@@ -317,7 +338,7 @@ for key in ("results", "running", "done"):
         st.session_state[key] = {} if key == "results" else False
 
 
-# ── Hero ──────────────────────────────────────────────────────────────────────
+# ── Hero section ──────────────────────────────────────────────────────────────
 st.markdown("""
 <div class="hero">
     <div class="hero-eyebrow">Multi-Agent AI System</div>
@@ -350,7 +371,7 @@ with col_input:
     <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:1.5rem;">
         <span style="font-family:'DM Mono',monospace;font-size:0.68rem;color:#605850;letter-spacing:0.1em;">TRY →</span>
     """, unsafe_allow_html=True)
-    examples = ["LLM agents 2025", "CRISPR gene editing", "Fusion energy progress"]
+    examples = ["LLM agents 2026", "CRISPR gene editing", "Fusion energy progress"]
     for ex in examples:
         st.markdown(f"""
         <span style="
@@ -376,12 +397,8 @@ with col_pipeline:
         if not r:
             return "waiting"
         steps = ["search", "reader", "writer", "critic"]
-        idx = steps.index(step)
-        completed = list(r.keys())
-        # figure out which steps are done
         if step in r:
             return "done"
-        # which step is running now (first not in r)
         if st.session_state.running:
             for i, k in enumerate(steps):
                 if k not in r:
@@ -394,7 +411,7 @@ with col_pipeline:
     step_card("04", "Critic Chain",  s("critic"), "Reviews & scores the report")
 
 
-# ── Run pipeline ──────────────────────────────────────────────────────────────
+# ── Run pipeline (matches pipeline.py logic) ──────────────────────────────
 if run_btn:
     if not topic.strip():
         st.warning("Please enter a research topic first.")
@@ -407,47 +424,86 @@ if run_btn:
 if st.session_state.running and not st.session_state.done:
     results = {}
     topic_val = st.session_state.topic_input
+    raw_tavily = ""
+    urls = []
 
-    # ── Step 1: Search ──
+    # Step 1: Search Agent + direct Tavily call
     with st.spinner("🔍  Search Agent is working…"):
-        search_agent = build_search_agent()
-        sr = search_agent.invoke({
-            "messages": [("user", f"Find recent, reliable and detailed information about: {topic_val}")]
-        })
-        results["search"] = sr["messages"][-1].content
-        st.session_state.results = dict(results)
-    st.rerun() if False else None   # keep inline for now
+        try:
+            raw_tavily = web_search.invoke({"query": topic_val})
+            urls = re.findall(r'URL:\s*(https?://[^\s\n]+)', raw_tavily)
+            logger.info(f"Extracted URLs: {urls}")
+        except Exception as e:
+            logger.error(f"Direct Tavily call failed: {e}")
+            raw_tavily = ""
+            urls = []
 
-    # ── Step 2: Reader ──
+        try:
+            search_agent = build_search_agent()
+            sr = safe_invoke(search_agent, {
+                "messages": [("user", f"Search ONCE for: {topic_val}")]
+            })
+            results["search"] = sr['messages'][-1].content
+        except Exception as e:
+            logger.error(f"Search agent failed: {e}")
+            results["search"] = raw_tavily if raw_tavily else f"Search failed: {str(e)}"
+
+        st.session_state.results = dict(results)
+        time.sleep(5)
+
+    # Step 2: Reader Agent
     with st.spinner("📄  Reader Agent is scraping top resources…"):
-        reader_agent = build_reader_agent()
-        rr = reader_agent.invoke({
-            "messages": [("user",
-                f"Based on the following search results about '{topic_val}', "
-                f"pick the most relevant URL and scrape it for deeper content.\n\n"
-                f"Search Results:\n{results['search'][:800]}"
-            )]
-        })
-        results["reader"] = rr["messages"][-1].content
-        st.session_state.results = dict(results)
+        try:
+            if urls:
+                target_url = urls[0]
+                logger.info(f"Scraping URL: {target_url}")
+                reader_agent = build_reader_agent()
+                rr = safe_invoke(reader_agent, {
+                    "messages": [("user",
+                        f"Call scrape_url tool ONCE on this URL:\n{target_url}"
+                    )]
+                })
+                results["reader"] = rr['messages'][-1].content
+            else:
+                logger.warning("No URLs found – using raw Tavily content as reader output")
+                results["reader"] = raw_tavily if raw_tavily else "No content available"
+        except Exception as e:
+            logger.error(f"Reader agent failed: {e}")
+            results["reader"] = raw_tavily if raw_tavily else results.get('search', '')
 
-    # ── Step 3: Writer ──
+        st.session_state.results = dict(results)
+        time.sleep(5)
+
+    # Step 3: Writer Chain
     with st.spinner("✍️  Writer is drafting the report…"):
         research_combined = (
-            f"SEARCH RESULTS:\n{results['search']}\n\n"
-            f"DETAILED SCRAPED CONTENT:\n{results['reader']}"
+            f"SEARCH RESULTS:\n{results['search'][:800]}\n\n"
+            f"SCRAPED CONTENT:\n{results['reader'][:800]}"
         )
-        results["writer"] = writer_chain.invoke({
-            "topic": topic_val,
-            "research": research_combined
-        })
-        st.session_state.results = dict(results)
+        try:
+            results["writer"] = safe_invoke(writer_chain, {
+                "topic": topic_val,
+                "research": research_combined
+            })
+        except Exception as e:
+            logger.error(f"Writer chain failed: {e}")
+            results["writer"] = f"Report generation failed: {str(e)}"
 
-    # ── Step 4: Critic ──
+        st.session_state.results = dict(results)
+        time.sleep(15)
+
+    # Step 4: Critic Chain
     with st.spinner("🧐  Critic is reviewing the report…"):
-        results["critic"] = critic_chain.invoke({
-            "report": results["writer"]
-        })
+        try:
+            results["critic"] = safe_invoke(critic_chain, {
+                "report": results["writer"][:1500]
+            })
+        except RateLimitError:
+            results["critic"] = "Rate limit — run again after 1 minute."
+        except Exception as e:
+            logger.error(f"Critic chain failed: {e}")
+            results["critic"] = f"Critic failed: {str(e)}"
+
         st.session_state.results = dict(results)
 
     st.session_state.running = False
@@ -462,7 +518,6 @@ if r:
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
     st.markdown('<div class="section-heading">Results</div>', unsafe_allow_html=True)
 
-    # Raw outputs in expanders
     if "search" in r:
         with st.expander("🔍 Search Results (raw)", expanded=False):
             st.markdown(f'<div class="result-panel"><div class="result-panel-title">Search Agent Output</div>'
@@ -473,16 +528,14 @@ if r:
             st.markdown(f'<div class="result-panel"><div class="result-panel-title">Reader Agent Output</div>'
                         f'<div class="result-content">{r["reader"]}</div></div>', unsafe_allow_html=True)
 
-    # Final report
     if "writer" in r:
         st.markdown("""
         <div class="report-panel">
             <div class="panel-label orange">📝 Final Research Report</div>
         """, unsafe_allow_html=True)
-        st.markdown(r["writer"])   # render markdown natively
+        st.markdown(r["writer"])
         st.markdown("</div>", unsafe_allow_html=True)
 
-        # Download
         st.download_button(
             label="⬇  Download Report (.md)",
             data=r["writer"],
@@ -490,7 +543,6 @@ if r:
             mime="text/markdown",
         )
 
-    # Critic feedback
     if "critic" in r:
         st.markdown("""
         <div class="feedback-panel">
@@ -500,7 +552,6 @@ if r:
         st.markdown("</div>", unsafe_allow_html=True)
 
 
-# ── Footer ────────────────────────────────────────────────────────────────────
 st.markdown("""
 <div class="notice">
     ResearchMind · Powered by LangChain multi-agent pipeline · Built with Streamlit
